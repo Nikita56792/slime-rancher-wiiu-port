@@ -1,0 +1,48 @@
+# Build outputs, game data, donor binaries, keys, and local caches
+aotbuild/
+boot-logs/
+deps/
+out/
+title/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Native & Wii U binaries / assets
+*.rpx
+*.rpl
+*.elf
+*.o
+*.a
+*.dll
+*.exe
+*.assets
+*.resS
+*.resource
+*.gsh
+*.app
+*.h3
+*.tik
+*.tmd
+*.cert
+*.wuhb
+*.wud
+*.wux
+
+# Console keys & personal logs
+*.key
+otp.bin
+seeprom.bin
+slime_wiiu.log
+
+# Compiled host binaries
+tools/gcadpcm_enc
+tools/ima_adpcm_enc
+tools/hlslcc_build/
+tools/HLSLcc/
+
+# OS / editor artifacts
+.DS_Store
+._*
+.vscode/
