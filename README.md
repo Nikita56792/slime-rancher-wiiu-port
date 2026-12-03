@@ -273,3 +273,9 @@ An Aroma `.wuhb` bundle (`wuhbtool`) packages a single homebrew `.rpx` plus a `w
 2. The engine mounts assets from standard Cafe OS `/vol/content/Data` and commits saves via Cafe OS `/$SAVE` quota APIs (`SaveCommand.FlushQuota`), which require an installed title ID (`0005000021000002`) rather than a transient `.wuhb` homebrew mount.
 
 Installing the locally built WUP package via **WUP Installer GX2** or **NUSspli** (with CFW sigpatches) is therefore required.
+
+## License
+
+Released under the **MIT License** — see [LICENSE](LICENSE).
+
+This software is provided **"AS IS"**, without warranty of any kind, express or implied. In no event shall the authors or copyright holders be liable for any claim, damages, or other liability arising from its use.
