@@ -274,6 +274,20 @@ An Aroma `.wuhb` bundle (`wuhbtool`) packages a single homebrew `.rpx` plus a `w
 
 Installing the locally built WUP package via **WUP Installer GX2** or **NUSspli** (with CFW sigpatches) is therefore required.
 
+---
+
+## Parhelio Links & Support
+
+- **Website:** [parhelio.ru](https://parhelio.ru) (RU/CIS) · [global.parhelio.ru](https://global.parhelio.ru) (Global)
+- **Documentation:** [Slime Rancher on Wii U (RU)](https://parhelio.ru/docs/games/slime-rancher/) · [EN](https://parhelio.ru/docs/en/games/slime-rancher/)
+- **Parhelio Launcher:** [parhelio.ru/#launcher](https://parhelio.ru/#launcher)
+- **Support / Donate:** [Boosty](https://boosty.to/parhelios/donate) · [ЮMoney](https://yoomoney.ru/to/4100119696403242)
+- **Contact:** [help@parhelio.ru](mailto:help@parhelio.ru)
+
+Independent project, not affiliated with Nintendo or original rights holders.
+
+---
+
 ## License
 
 Released under the **MIT License** — see [LICENSE](LICENSE).
