@@ -280,7 +280,8 @@ Installing the locally built WUP package via **WUP Installer GX2** or **NUSspli*
 
 - **Website:** [parhelio.ru](https://parhelio.ru) (RU/CIS) · [global.parhelio.ru](https://global.parhelio.ru) (Global)
 - **Documentation:** [Slime Rancher on Wii U (RU)](https://parhelio.ru/docs/games/slime-rancher/) · [EN](https://parhelio.ru/docs/en/games/slime-rancher/)
-- **Parhelio Launcher:** [parhelio.ru/#launcher](https://parhelio.ru/#launcher)
+- **Parhelio Launcher (All-in-One BYOA):** [parhelio.ru/#launcher](https://parhelio.ru/#launcher) · [GitHub](https://github.com/Nikita56792/parhelio-launcher)
+- **Standalone Wii U Builder (GUI & CLI):** [Nikita56792/parhelio-builders](https://github.com/Nikita56792/parhelio-builders)
 - **Support / Donate:** [Boosty](https://boosty.to/parhelios/donate) · [ЮMoney](https://yoomoney.ru/to/4100119696403242)
 - **Contact:** [help@parhelio.ru](mailto:help@parhelio.ru)
 
