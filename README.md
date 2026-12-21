@@ -51,7 +51,7 @@ Target environment: retail Nintendo Wii U running homebrew CFW with signature pa
 1. **Managed Compatibility & Full-AOT (`Unity 2017.1.3f1 → 5.6.5p4`)**:
    - `RewriteSlimeWiiU.cs` rewrites all four game assemblies (`Assembly-CSharp.dll`, `Assembly-CSharp-firstpass.dll`, `Assembly-UnityScript.dll`, `Logger.dll`) via Mono.Cecil: maps missing 2017.1 APIs (`InvalidDataException → IOException`, `UnityEngine.Analytics` stub, `ScreenCapture` no-op), strips PC-only plugins (Steam, Discord, GifRecorder, `System.Web.Services`/`MantisConnect`, native/XInput managers), redirects `/$SAVE` `File.Copy`/`File.Move` to `FileStream` copies plus explicit `SaveCommand.FlushQuota()`, and devirtualizes generic virtual/interface calls to avoid PPC IMT traps.
    - `build_slime_aot.py` expands `mscorlib_dll.rpl` to `4096` specific / `4096` rgctx / `4096` imt trampolines, stamps MVIDs/versions/public-key tokens across the 8 BCL/Unity modules (`patch_dll_identity.py`, `build_stub.py`), and compiles **50,719 / 50,719 methods (100%)** in Full-AOT PPC GHS ABI.
-   - `SlimeWiiUHelper.cs` is compiled and cloned into `Assembly-CSharp.dll` under strict Mono AOT v67 constraints (no `try/catch/finally/foreach/using/lock`, no direct cross-helper calls). It provides `WiiUInControlDevice` (GamePad + Pro Controller), software `vp_Utility.LockCursor`, `WiiUInputFieldGate` (prevents spurious SWKBD popups), `WiiUFastTween` (zero-GC replacement for `iTween`), `WiiUFastLocalization` (single-pass `O(N)` replacement for regex parsing), scalar `RubberBoneEffect`, adaptive `30–40 Hz` physics (`Time.maximumDeltaTime = 0.035f`), zero-`FindObjectsOfType` spatial cullers, and Boehm heap management (`+16 MB` pre-expansion, pause-only GC, `+410–680 KB/s → +123 KB/s` allocation rate).
+   - `SlimeWiiUHelper.cs` is compiled and cloned into `Assembly-CSharp.dll` under strict Mono AOT v67 constraints (no `try/catch/finally/foreach/using/lock`, no direct cross-helper calls). It provides `WiiUInControlDevice` (GamePad + Pro Controller), software `vp_Utility.LockCursor`, `WiiUInputFieldGate` (prevents spurious SWKBD popups), `WiiUFastTween` (zero-GC replacement for `iTween`), `WiiUFastLocalization` (single-pass `O(N)` replacement for regex parsing), scalar `RubberBoneEffect`, adaptive `30–40 Hz` physics (`Time.maximumDeltaTime = 0.035f`), zero-`FindObjectsOfType` spatial cullers, VSync-safe cold-boot splash presentation (`v46`), and safe 4-stage world-load / pause-only Boehm GC management (`+410–680 KB/s → +123 KB/s` allocation rate, preserving full MEM2 margin across reloads).
 
 2. **Native C/PowerPC Core 2 SIMD Plugin (`slime_wiiu.rpl`, 39 exports)**:
    - Built with devkitPPC (`-mcpu=750 -meabi -mhard-float -O2 -Wa,-m750cl`) and `wut`.
@@ -67,7 +67,7 @@ Target environment: retail Nintendo Wii U running homebrew CFW with signature pa
 4. **GX2 Shaders, Early-Z, and Single-RT Luma AMD CAS (`720p → 576p`)**:
    - `extract_slime_shaders.py` + `dxbc_rdef.py` + `hlslcc_cli.cpp` + `compile_slime_wiiu_shaders.py` translate and compile **3,786 GX2 CAFE shaders** (`2,821` PS + `965` VS, `0` R600 errors).
    - Automated Latte optimization passes unroll all ShaderForge `while(true)` fBM loops (47 PS + 19 VS), cut `SR/Paintlight/Triplanar Topper` from `25–31 → 5–12` TEX fetches with distance fades, restore hardware Early-Z/Hi-Z (`KILL_ENABLE = 0`) by removing dead `discard` instructions, remove `gl_FrontFacing` (unsupported on r600/Latte), synthesize orthonormal tangents for batched decal surfaces, and eliminate all `GrabPass` calls.
-   - `shaders/amdcas/luma_cas.frag` implements a single-pass luma-only 5-tap AMD FidelityFX CAS upscaler (~11 VLIW5 bundles) driven by `WiiUAMDCAS` with a single 64×64-aligned MEM1 RenderTarget across 3 DRS tiers: native `1280×720` (0 MB RT, CAS bypassed) → `1152×648` (`CAS 0.70`) → `1024×576` floor (`CAS 0.78`).
+   - `shaders/amdcas/luma_cas.frag` implements a single-pass luma-only 5-tap AMD FidelityFX CAS upscaler (~11 VLIW5 bundles) driven by `WiiUAMDCAS` and a dedicated Display 0 onscreen blitter (`WiiUCasPresentBlit`) with a single MEM1 RenderTarget across 3 DRS tiers: native `1280×720` (0 MB RT, CAS bypassed) → `1152×648` (`CAS 0.70`) → `1024×576` floor (`CAS 0.78`).
 
 5. **AX DSP Hardware Audio (`583/583` GCADPCM) & RPX Audio Patch**:
    - `gcadpcm_enc.c` and `convert_slime_audio.py` transcode all **583 / 583** `AudioClip` assets into native 4-bit `GCADPCM` inside FSB5 (`mode = 6`, `chunk = 7`, 2-byte stereo interleave, `m_CompressionFormat = 8`, `m_LoadType = 0`, streaming threshold `128 KB`, 432 short 3D SFX downmixed to 24 kHz mono).
@@ -75,7 +75,7 @@ Target environment: retail Nintendo Wii U running homebrew CFW with signature pa
 
 6. **Independent Wii U GamePad `MapUI` (DRC Display 1)**:
    - Console `Unity-master.rpx` keeps `IsDRCBufferDisabled = 0` so `cafe::InitRenderTargetsDRC()` initializes Display 1.
-   - When GamePad map mode is enabled, `MapUI` is isolated on layer `30`, rendered on demand (`3 Hz` idle / `15 Hz` during touch + 0.6 s inertia) into a `1024×576` RT and blitted to Display 1 via `WiiUDrcBlit`, with `InControl.MouseBindingSource` gated while active so touchscreen taps never leak into TV aiming or vacpack controls.
+   - When GamePad map mode is enabled, `MapUI` is isolated on layer `30`, rendered on demand (`3 Hz` idle / `15 Hz` during touch + 0.6 s inertia) into a native `854×480` RT and blitted to Display 1 via `WiiUDrcBlit`, with dual-space touchscreen zoom/pan controls and `InControl.MouseBindingSource` gated while active so touchscreen taps never leak into TV aiming or vacpack controls.
 
 ---
 
@@ -283,6 +283,19 @@ An Aroma `.wuhb` bundle (`wuhbtool`) packages a single homebrew `.rpx` plus a `w
 2. The engine mounts assets from standard Cafe OS `/vol/content/Data` and commits saves via Cafe OS `/$SAVE` quota APIs (`SaveCommand.FlushQuota`), which require an installed title ID (`0005000021000002`) rather than a transient `.wuhb` homebrew mount.
 
 Installing the locally built WUP package via **WUP Installer GX2** or **NUSspli** (with CFW sigpatches) is therefore required.
+
+---
+
+## 6. Recent Runtime Updates (`v45–v46`)
+
+### `v46` — Cold-Boot NaN Deadlock Fix & VSync Splash Presentation
+- **`CompanyLogoScene` NaN hang fix (`SlimeWiiUHelper.cs`)**: `SpeedupCompanyLogo()` now sets `splashFadeInWaitTime = 0.01f` instead of `0.0f` and resets `_standaloneStartVSyncFrames = 0`. Setting `0.0f` caused `CompanyLogoScene.Update()` State 5 (`Time.deltaTime / splashFadeInWaitTime`) to evaluate `0.0f / 0.0f = NaN` on real Wii U whenever `vSyncCount = 0` produced a zero-delta frame, permanently stalling the boot sequence.
+- **3-frame VSync title splash presentation (`SlimeWiiUHelper.cs`, `RewriteSlimeWiiU.cs`)**: Added `WaitStandaloneStartSplashFrame()`, hooked at `StandaloneStartScreen.Update()` entry, to present 3 VSync-paced frames (`vSyncCount = 1`, `targetFrameRate = 60`) so GX2 reliably scans out the "Slime Rancher" title logo to TV & GamePad before synchronous `FastSyncLoadMainMenu("MainMenu")` begins.
+
+### `v45` — 2nd-Save MEM2 Safety, Onscreen TV CAS & Native 854×480 GamePad Map
+- **Safe 4-stage async world load & MEM2 reclamation (`SlimeWiiUHelper.cs`)**: Destroyed `MainMenu` roots one frame before `GC.Collect()` + `Resources.UnloadUnusedAssets()`, delayed post-quit unload by 3 frames, unloaded deferred world SFX on quit/load (warming them after `worldGenerated` settles), and removed the artificial Boehm heap pre-expansion slab to preserve MEM2 margin across reloads and new saves.
+- **Dedicated Display 0 onscreen CAS blitter (`SlimeWiiUHelper.cs`, `RewriteSlimeWiiU.cs`)**: Moved CAS upscaling out of `FPSCamera.OnPostRender()` (`Graphics.SetRenderTarget(null)`) into a dedicated TV-only camera (`WiiUCasPresentBlit`), preventing Display 0/Display 1 render-target collisions when GamePad Map mode is active.
+- **Native `854×480` GamePad `MapUI` & touch zoom/pan (`SlimeWiiUHelper.cs`)**: Switched `_drcMapRt` to native `854×480` without mutating `_drcMapCam` inside `OnPostRender`, and added dual-space touchscreen hit-testing (`UpdateDrcMapButtons`) for `+` / `-` zoom and directional pan buttons.
 
 ---
 

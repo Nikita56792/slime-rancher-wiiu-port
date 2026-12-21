@@ -241,7 +241,7 @@ namespace WiiUPort
             // Zero-cost hardware TV -> GamePad (DRC) video + audio mirroring!
             Core.gamePadSource = DisplayIndex.TV;
             AudioSourceOutput.SetMainAudioOutput(AudioOutput.TV | AudioOutput.GamePad);
-            WiiU_LogLine("[SlimeWiiU] Stage 1: AttachWiiUDevice v44 (SafeAnimLoad + DrcMapFix + MainMenuFPS + RuinsSolid + WorldOpt)");
+            WiiU_LogLine("[SlimeWiiU] Stage 1: AttachWiiUDevice v46 (BootNaNFix + SplashLogoVSync + Safe2ndSaveRAM + OnscreenTV-CAS + DrcMapLive+ZoomFix + StdBootSound)");
             WiiUInControlDevice dev = new WiiUInControlDevice();
             InputManager.AttachDevice(dev);
         }
@@ -386,6 +386,15 @@ namespace WiiUPort
         private Selectable[] _drcMapSelectables;
         private Navigation.Mode[] _drcSavedNavModes;
         private MapControls _drcMapControls;
+        private MapScrollRect _drcMapScrollRect;
+        private RectTransform _drcBtnZoomIn;
+        private RectTransform _drcBtnZoomOut;
+        private RectTransform _drcBtnUp;
+        private RectTransform _drcBtnDown;
+        private RectTransform _drcBtnLeft;
+        private RectTransform _drcBtnRight;
+        private PerformWhileMouseDown[] _drcDisabledHoldBtns;
+        private bool _drcBtnHolding;
         private Graphic[] _drcDisabledCompassGraphics;
         private RenderTexture _drcMapRt;
         private GameObject _drcMapCamGo;
@@ -488,13 +497,13 @@ namespace WiiUPort
         private static bool _wasInWorld;
         private static string _pendingScene;
         private static LoadSceneMode _pendingMode;
-        private static int _loadStage; // 0=idle, 1=destroy MainMenu & start UnloadUnusedAssets, 2=wait unload -> LoadSceneAsync
+        private static int _loadStage; // 0=idle, 1=destroy MainMenu, 2=GC+UnloadUnusedAssets, 3=wait unload, 4=LoadSceneAsync
         private static AsyncOperation _unloadOp;
-        private static bool _gcHeapExpanded;
         private static AudioClip[] _deferredAudioClips;
         private static int _deferredAudioIdx;
         private static bool _deferredAudioScanned;
         private static bool _deferredAudioDone;
+        private int _postQuitUnloadFrames;
         private float _lastPauseGcTime;
 
         private void OnUnityLog(string condition, string stackTrace, LogType type)
@@ -531,13 +540,8 @@ namespace WiiUPort
 
         private static void OnAnyCamPostRender(Camera cam)
         {
-            if (_instance != null && cam == _instance._drcMapCam)
-            {
-                cam.targetTexture = null;
-                cam.enabled = false;
-                RenderTexture.active = null;
+            if (_instance != null && (cam == _instance._drcMapCam || cam == _instance._drcPresentCam))
                 return;
-            }
             int kind = (_instance != null && cam == _instance._fpsCam) ? 0 : 1;
             WiiU_ProfPostRender(kind);
             if (_gcSampleFrame && kind == 0)
@@ -904,15 +908,35 @@ namespace WiiUPort
             }
         }
 
-        // Shorten CompanyLogoScene's hardcoded 5.5s idle splash to ~0.75s (faster cold boot!)
+        // Shorten CompanyLogoScene's hardcoded 5.5s idle splash to ~0.2s (faster cold boot!)
+        // CRITICAL (v46): splashFadeInWaitTime MUST be strictly > 0.0f! Setting 0.0f causes
+        // CompanyLogoScene.Update() State 5 (`deltaTime / splashFadeInWaitTime`) to produce
+        // 0.0f / 0.0f = NaN when vSyncCount=0 yields deltaTime==0, permanently hanging on `ble.un`!
         public static void SpeedupCompanyLogo(CompanyLogoScene cls)
         {
             if (cls == null) return;
+            _standaloneStartVSyncFrames = 0;
             cls.logoFadeInTime = 0.02f;
             cls.logoHoldTime = 0.08f;
             cls.logoFadeOutTime = 0.02f;
-            cls.splashFadeInWaitTime = 0.0f;
+            cls.splashFadeInWaitTime = 0.01f;
             cls.splashFadeInTime = 0.03f;
+        }
+
+        private static int _standaloneStartVSyncFrames;
+
+        // Present 3 VSync-paced frames of StandaloneStart (official "Slime Rancher" title logo)
+        // BEFORE FastSyncLoadMainMenu blocks Core 1 for ~23s synchronous MainMenu loading.
+        public static bool WaitStandaloneStartSplashFrame()
+        {
+            if (_standaloneStartVSyncFrames < 3)
+            {
+                _standaloneStartVSyncFrames++;
+                QualitySettings.vSyncCount = 1;
+                Application.targetFrameRate = 60;
+                return true;
+            }
+            return false;
         }
 
         // Clamp SECTR_AudioSystem AudioSource pool (48/4 eliminates 320x idle AudioSource DSP overhead!)
@@ -1005,7 +1029,8 @@ namespace WiiUPort
         public static void PrepareQuitToMainMenu()
         {
             if (_instance != null)
-                _instance.ForceCloseDrcMap();
+                _instance.ReleaseDrcMapResources();
+            UnloadDeferredAudioClips();
             ResetMusicForMainMenu();
             Type casType = Type.GetType("WiiUPort.WiiUAMDCAS, Assembly-CSharp");
             if (casType != null)
@@ -1092,9 +1117,30 @@ namespace WiiUPort
             if (_deferredAudioIdx >= len)
             {
                 _deferredAudioDone = true;
-                _deferredAudioClips = null;
                 WiiU_LogLine("[WiiUAudioWarm] Preloaded " + len + " deferred world SFX cleanly t=" + ((int)Time.realtimeSinceStartup) + "s");
             }
+        }
+
+        private static void UnloadDeferredAudioClips()
+        {
+            AudioClip[] list = _deferredAudioClips;
+            if (list != null)
+            {
+                int unloaded = 0;
+                for (int i = 0; i < list.Length; i++)
+                {
+                    AudioClip c = list[i];
+                    if (c != null && c.loadState == AudioDataLoadState.Loaded)
+                    {
+                        c.UnloadAudioData();
+                        unloaded++;
+                    }
+                }
+                if (unloaded > 0)
+                    WiiU_LogLine("[WiiUAudioWarm] Unloaded " + unloaded + " deferred world SFX to free MEM2");
+            }
+            _deferredAudioIdx = 0;
+            _deferredAudioDone = false;
         }
 
         // Fast Animated Async World Load (v30):
@@ -1198,9 +1244,7 @@ namespace WiiUPort
             }
             long allocMB = UnityEngine.Profiling.Profiler.GetTotalAllocatedMemoryLong() / 1048576L;
             long rsvMB = UnityEngine.Profiling.Profiler.GetTotalReservedMemoryLong() / 1048576L;
-            WiiU_LogLine("[SlimeWiiU] PrepareWorldLoad ready (FastLoad 30Hz+SubCanvas): Alloc=" + allocMB + "MB Rsv=" + rsvMB + "MB");
-            if (!_deferredAudioDone && allocMB < 290L)
-                PumpDeferredAudioClips(512);
+            WiiU_LogLine("[SlimeWiiU] PrepareWorldLoad ready (Safe4StageAsyncLoad): Alloc=" + allocMB + "MB Rsv=" + rsvMB + "MB");
             WiiU_FlushLog();
         }
 
@@ -1651,7 +1695,7 @@ namespace WiiUPort
                 _drcMapCam.orthographicSize = 5f;
                 _drcMapCam.nearClipPlane = 0.3f;
                 _drcMapCam.farClipPlane = 100f;
-                _drcMapCam.depth = -100f; // Renders cleanly BEFORE FPSCamera (depth 0) in native PlayerRender!
+                _drcMapCam.depth = 50f; // Renders AFTER FPSCamera (depth 0) in offscreen pass; NEVER mutated in OnPostRender!
                 _drcMapCam.cullingMask = (1 << 30);
                 _drcMapCam.clearFlags = CameraClearFlags.SolidColor;
                 _drcMapCam.backgroundColor = new Color(0.11f, 0.56f, 0.72f, 1f);
@@ -1700,13 +1744,15 @@ namespace WiiUPort
             EnsureDrcCameras();
             if (_drcMapRt == null)
             {
-                // 896x512 (exact 14x64 x 8x64 GX2 macrotile-aligned, 16:9, sharper than 854x480 DRC & -1.2 MB MEM1 vs 1024x576!)
-                _drcMapRt = new RenderTexture(896, 512, 24, RenderTextureFormat.ARGB32);
+                // Exact 854x480 1:1 native Wii U GamePad resolution: pixel-sharp text/icons, -0.4 MB MEM1, and 1:1 DRC touch!
+                _drcMapRt = new RenderTexture(854, 480, 24, RenderTextureFormat.ARGB32);
                 _drcMapRt.useMipMap = false;
                 _drcMapRt.antiAliasing = 1;
                 _drcMapRt.filterMode = FilterMode.Bilinear;
                 _drcMapRt.Create();
             }
+            if (_drcMapCam != null)
+                _drcMapCam.targetTexture = _drcMapRt;
             if (_drcBlitComp != null)
                 _drcPresentCamGo.SendMessage("SetDrcSourceRt", _drcMapRt, SendMessageOptions.DontRequireReceiver);
 
@@ -1805,13 +1851,50 @@ namespace WiiUPort
             EventSystem es = EventSystem.current;
             if (es != null) es.SetSelectedGameObject(null);
 
-            // Fix ScreenSpaceCamera 3D raycast occlusion: Compass (600x600 at z=-200) sat IN FRONT OF
-            // ZoomIn/ZoomOut/Up/Down/Left/Right (z=0), stealing every touch tap on + / - zoom buttons!
+            // Cache MapScrollRect + MapControls button RectTransforms for dual-space (854x480 & 1280x720) DRC touch zoom/pan!
+            // Also disable Compass raycastTarget and PerformWhileMouseDown while in DRC Map mode so our direct hit-tester
+            // drives +, -, N/S/E/W at exact 1x speed regardless of Display 1 touch coordinate space!
             MapControls mc = ui.GetComponentInChildren<MapControls>(true);
             _drcMapControls = mc;
+            _drcMapScrollRect = ui.GetComponentInChildren<MapScrollRect>(true);
+            _drcBtnZoomIn = null;
+            _drcBtnZoomOut = null;
+            _drcBtnUp = null;
+            _drcBtnDown = null;
+            _drcBtnLeft = null;
+            _drcBtnRight = null;
+            _drcDisabledHoldBtns = null;
+            _drcBtnHolding = false;
             _drcDisabledCompassGraphics = null;
             if (mc != null)
             {
+                if (mc.scrollView != null && _drcMapScrollRect == null)
+                    _drcMapScrollRect = mc.scrollView.GetComponent<MapScrollRect>();
+                if (mc.zoomInButton != null) _drcBtnZoomIn = mc.zoomInButton.GetComponent<RectTransform>();
+                if (mc.zoomOutButton != null) _drcBtnZoomOut = mc.zoomOutButton.GetComponent<RectTransform>();
+                if (mc.upButton != null) _drcBtnUp = mc.upButton.GetComponent<RectTransform>();
+                if (mc.downButton != null) _drcBtnDown = mc.downButton.GetComponent<RectTransform>();
+                if (mc.leftButton != null) _drcBtnLeft = mc.leftButton.GetComponent<RectTransform>();
+                if (mc.rightButton != null) _drcBtnRight = mc.rightButton.GetComponent<RectTransform>();
+
+                PerformWhileMouseDown[] pwms = mc.GetComponentsInChildren<PerformWhileMouseDown>(true);
+                int pwmCnt = 0;
+                for (int pi = 0; pi < pwms.Length; pi++)
+                    if (pwms[pi] != null && pwms[pi].enabled) pwmCnt++;
+                if (pwmCnt > 0)
+                {
+                    _drcDisabledHoldBtns = new PerformWhileMouseDown[pwmCnt];
+                    int wi = 0;
+                    for (int pi = 0; pi < pwms.Length; pi++)
+                    {
+                        if (pwms[pi] != null && pwms[pi].enabled)
+                        {
+                            pwms[pi].enabled = false;
+                            _drcDisabledHoldBtns[wi++] = pwms[pi];
+                        }
+                    }
+                }
+
                 Transform compTr = mc.transform.Find("Compass");
                 if (compTr != null)
                 {
@@ -1833,12 +1916,6 @@ namespace WiiUPort
                         }
                     }
                 }
-                SetButtonZ(mc.zoomInButton, -220f);
-                SetButtonZ(mc.zoomOutButton, -220f);
-                SetButtonZ(mc.upButton, -220f);
-                SetButtonZ(mc.downButton, -220f);
-                SetButtonZ(mc.leftButton, -220f);
-                SetButtonZ(mc.rightButton, -220f);
             }
 
             _drcMapUi = ui;
@@ -1854,7 +1931,7 @@ namespace WiiUPort
             RenderDrcMapNow(true);
             if (_drcPresentCam != null) _drcPresentCam.enabled = true;
             Core.gamePadSource = DisplayIndex.GamePad;
-            WiiU_LogLine("[WiiUDrcMap] Opened on GamePad (896x512->DRC, live TV uninterrupted)");
+            WiiU_LogLine("[WiiUDrcMap] Opened on GamePad (854x480->DRC, live TV uninterrupted)");
             WiiU_FlushLog();
         }
 
@@ -1876,22 +1953,33 @@ namespace WiiUPort
             if (_drcPresentCamGo != null && _drcBlitComp != null)
                 _drcPresentCamGo.SendMessage("ClearDrcSourceRt", SendMessageOptions.DontRequireReceiver);
 
+            if (_drcDisabledHoldBtns != null)
+            {
+                for (int pi = 0; pi < _drcDisabledHoldBtns.Length; pi++)
+                    if (_drcDisabledHoldBtns[pi] != null) _drcDisabledHoldBtns[pi].enabled = true;
+                _drcDisabledHoldBtns = null;
+            }
+            if (_drcBtnHolding && _drcMapScrollRect != null)
+            {
+                _drcMapScrollRect.horizontal = true;
+                _drcMapScrollRect.vertical = true;
+            }
+            _drcBtnHolding = false;
+            _drcMapScrollRect = null;
+            _drcBtnZoomIn = null;
+            _drcBtnZoomOut = null;
+            _drcBtnUp = null;
+            _drcBtnDown = null;
+            _drcBtnLeft = null;
+            _drcBtnRight = null;
+
             if (_drcDisabledCompassGraphics != null)
             {
                 for (int ci = 0; ci < _drcDisabledCompassGraphics.Length; ci++)
                     if (_drcDisabledCompassGraphics[ci] != null) _drcDisabledCompassGraphics[ci].raycastTarget = true;
                 _drcDisabledCompassGraphics = null;
             }
-            if (_drcMapControls != null)
-            {
-                SetButtonZ(_drcMapControls.zoomInButton, 0f);
-                SetButtonZ(_drcMapControls.zoomOutButton, 0f);
-                SetButtonZ(_drcMapControls.upButton, 0f);
-                SetButtonZ(_drcMapControls.downButton, 0f);
-                SetButtonZ(_drcMapControls.leftButton, 0f);
-                SetButtonZ(_drcMapControls.rightButton, 0f);
-                _drcMapControls = null;
-            }
+            _drcMapControls = null;
 
             if (_drcDisabledGrs != null)
             {
@@ -1974,8 +2062,103 @@ namespace WiiUPort
                 Canvas.ForceUpdateCanvases();
             _drcMapCam.targetTexture = _drcMapRt;
             _drcMapCam.Render();
-            _drcMapCam.targetTexture = null;
             RenderTexture.active = null;
+        }
+
+        private bool HitDrcBtn(RectTransform rt, Vector2 rawPos, Vector2 scaledPos)
+        {
+            if (rt == null || _drcMapCam == null) return false;
+            if (RectTransformUtility.RectangleContainsScreenPoint(rt, rawPos, _drcMapCam)) return true;
+            return RectTransformUtility.RectangleContainsScreenPoint(rt, scaledPos, _drcMapCam);
+        }
+
+        private bool UpdateDrcMapButtons()
+        {
+            if (_drcMapScrollRect == null || _drcMapCam == null) return false;
+            bool down = false;
+            Vector2 rawPos = Vector2.zero;
+            if (Input.touchCount > 0)
+            {
+                UnityEngine.Touch t = Input.GetTouch(0);
+                if (t.phase != TouchPhase.Ended && t.phase != TouchPhase.Canceled)
+                {
+                    down = true;
+                    rawPos = t.position;
+                }
+            }
+            else if (Input.GetMouseButton(0) || Input.GetMouseButtonDown(0))
+            {
+                down = true;
+                Vector3 mp = Input.mousePosition;
+                rawPos = new Vector2(mp.x, mp.y);
+            }
+
+            if (!down)
+            {
+                if (_drcBtnHolding)
+                {
+                    _drcBtnHolding = false;
+                    _drcMapScrollRect.horizontal = true;
+                    _drcMapScrollRect.vertical = true;
+                }
+                return false;
+            }
+
+            float sw = Screen.width >= 1280 ? (float)Screen.width : 1280f;
+            float sh = Screen.height >= 720 ? (float)Screen.height : 720f;
+            float cw = _drcMapRt != null ? (float)_drcMapRt.width : 854f;
+            float ch = _drcMapRt != null ? (float)_drcMapRt.height : 480f;
+            Vector2 scaledPos = new Vector2(rawPos.x * (cw / sw), rawPos.y * (ch / sh));
+
+            bool hit = false;
+            if (HitDrcBtn(_drcBtnZoomIn, rawPos, scaledPos))
+            {
+                _drcMapScrollRect.ZoomIn();
+                hit = true;
+            }
+            else if (HitDrcBtn(_drcBtnZoomOut, rawPos, scaledPos))
+            {
+                _drcMapScrollRect.ZoomOut();
+                hit = true;
+            }
+            else if (HitDrcBtn(_drcBtnUp, rawPos, scaledPos))
+            {
+                _drcMapScrollRect.ScrollUp();
+                hit = true;
+            }
+            else if (HitDrcBtn(_drcBtnDown, rawPos, scaledPos))
+            {
+                _drcMapScrollRect.ScrollDown();
+                hit = true;
+            }
+            else if (HitDrcBtn(_drcBtnLeft, rawPos, scaledPos))
+            {
+                _drcMapScrollRect.ScrollLeft();
+                hit = true;
+            }
+            else if (HitDrcBtn(_drcBtnRight, rawPos, scaledPos))
+            {
+                _drcMapScrollRect.ScrollRight();
+                hit = true;
+            }
+
+            if (hit)
+            {
+                if (!_drcBtnHolding)
+                {
+                    _drcBtnHolding = true;
+                    _drcMapScrollRect.horizontal = false;
+                    _drcMapScrollRect.vertical = false;
+                }
+                return true;
+            }
+            if (_drcBtnHolding)
+            {
+                _drcBtnHolding = false;
+                _drcMapScrollRect.horizontal = true;
+                _drcMapScrollRect.vertical = true;
+            }
+            return false;
         }
 
         // Pause 3D world geometry behind fullscreen MapUI (keeps _fpsCam enabled with cullingMask=0 so GX2
@@ -3347,7 +3530,7 @@ namespace WiiUPort
             _sceneTuned = false;
             _fpsTimer = Time.realtimeSinceStartup;
             _fogClipTimer = _fpsTimer;
-            WiiU_LogLine("[SlimeWiiU] Stage 2: Runtime v44 (SafeAnimLoad + DrcMapFix + MainMenuFPS + RuinsSolid + WorldOpt): "
+            WiiU_LogLine("[SlimeWiiU] Stage 2: Runtime v46 (BootNaNFix + SplashLogoVSync + Safe2ndSaveRAM + OnscreenTV-CAS + DrcMapLive+ZoomFix + StdBootSound): "
                 + Screen.width + "x" + Screen.height
                 + " lock=30fps(vSync=2) pxLgt=0 shLod=400 fixHz=30-dyn(30..40) audio=AX-DSP+DRC drs=576p..720p-CAS-1RT cpus=" + SystemInfo.processorCount
                 + " mem=" + SystemInfo.systemMemorySize + "MB drcSrc=" + Core.gamePadSource + " texLim=" + QualitySettings.masterTextureLimit
@@ -3416,8 +3599,7 @@ namespace WiiUPort
                 if (_wasInWorld)
                 {
                     ResetMusicForMainMenu();
-                    Resources.UnloadUnusedAssets();
-                    System.GC.Collect();
+                    _postQuitUnloadFrames = 3; // Wait 3 frames so worldGenerated teardown finishes before UnloadUnusedAssets!
                 }
             }
             WiiU_LogLine("[SlimeWiiU] Scene active: " + _lastScene + " t=" + ((int)Time.realtimeSinceStartup) + "s");
@@ -3438,23 +3620,13 @@ namespace WiiUPort
 
         private void LateUpdate()
         {
-            // Native PlayerRender DRC Map scheduling (v44): NEVER call _drcMapCam.Render() manually inside LateUpdate!
-            // Instead bind _drcMapRt and enable _drcMapCam (depth=-100) right before Unity's Canvas.willRenderCanvases
-            // + PlayerRender pass; OnAnyCamPostRender immediately clears targetTexture=null & enabled=false so TV
-            // WiiUAMDCAS and EventSystem GraphicRaycaster (1280x720) NEVER collide or leave trails!
+            // Native PlayerRender DRC Map scheduling (v45): NEVER mutate _drcMapCam inside OnAnyCamPostRender!
+            // Keep targetTexture=_drcMapRt bound while active and toggle ONLY enabled here before RenderCameras().
             if (_drcMapActive && _drcMapCam != null && _drcMapRt != null)
             {
-                if (_drcRenderThisFrame)
-                {
+                if (_drcMapCam.targetTexture != _drcMapRt)
                     _drcMapCam.targetTexture = _drcMapRt;
-                    _drcMapCam.enabled = true;
-                }
-                else
-                {
-                    _drcMapCam.enabled = false;
-                    if (_drcMapCam.targetTexture != null)
-                        _drcMapCam.targetTexture = null;
-                }
+                _drcMapCam.enabled = _drcRenderThisFrame;
             }
             if (_gcSampleFrame)
             {
@@ -3482,16 +3654,32 @@ namespace WiiUPort
                 _gcSampleFrame = false;
             }
 
-            // Fast 3-stage World Load (v42):
-            // Stage 1: Tear down MainMenu 3D roots (leaving LoadingUI + SourcePool + SECTR_AudioSystem alive so MainMenu
-            //          music keeps playing on Wii U's independent Core 0 / AX DSP FMOD mixer thread!).
-            //          Skip Resources.UnloadUnusedAssets() when Alloc < 380 MB so sharedassets2.assets (129.5 MB) stays
-            //          HOT in RAM instead of being evicted and re-read from NAND!
-            // Stage 2: Render 1 clean frame of LoadingUI on TV & GamePad.
-            // Stage 3: Execute synchronous SceneManager.LoadScene(sc, md) at 100% uninterrupted NAND + Core 1 speed
-            //          (zero 31.4ms/frame VSync sleeps, zero PreloadManager frame-slice stalls -> ~2-3x faster loads!).
+            // Post-quit delayed sweep: runs 3 frames after MainMenu activates so worldGenerated objects are 100% destroyed!
+            if (_postQuitUnloadFrames > 0 && _loadStage == 0)
+            {
+                _postQuitUnloadFrames--;
+                if (_postQuitUnloadFrames == 0)
+                {
+                    System.GC.Collect();
+                    Resources.UnloadUnusedAssets();
+                }
+            }
+
+            // Safe 4-stage Animated World Load (v45):
+            // Stage 1: Destroy MainMenu roots (including NewGameUI/LoadGameUI/3D diorama) + release DRC RT + unload
+            //          deferred world SFX (~18 MB), then WAIT 1 FRAME so Unity actually executes Destroy()!
+            // Stage 2: Run GC.Collect() + Resources.UnloadUnusedAssets() AFTER MainMenu objects are truly gone (~+50 MB freed!).
+            // Stage 3: Wait for UnloadUnusedAssets completion + final GC.Collect(), present 1 clean LoadingUI frame.
+            // Stage 4: Launch LoadSceneAsync at vSyncCount=0 + ThreadPriority.High (smooth slime/wind animation + music!).
             if (_loadStage == 1)
             {
+                _postQuitUnloadFrames = 0;
+                ReleaseDrcMapResources();
+                ClearPvs();
+                ClearWorldCullers();
+                ResetSpatialActors();
+                WiiU_SpatialReset();
+                UnloadDeferredAudioClips();
                 // Disable EnableImageWhenSelected before tearing down MainMenu so it never dereferences null EventSystem.current!
                 EnableImageWhenSelected[] ews = UnityEngine.Object.FindObjectsOfType<EnableImageWhenSelected>();
                 for (int ei = 0; ei < ews.Length; ei++)
@@ -3552,23 +3740,27 @@ namespace WiiUPort
                     clearCam.allowMSAA = false;
                     clearCam.allowHDR = false;
                 }
-                // ALWAYS reclaim MainMenu assets + Boehm GC heap before loading worldGenerated!
-                // Prevents MEM2 > 849 MB OOM buzz when creating a New Game or reloading after quitting to MainMenu.
-                System.GC.Collect();
-                _unloadOp = Resources.UnloadUnusedAssets();
-                _loadStage = 2;
+                _loadStage = 2; // Wait 1 frame so Unity actually destroys all MainMenu GameObjects before UnloadUnusedAssets!
                 return;
             }
             else if (_loadStage == 2)
             {
+                System.GC.Collect();
+                _unloadOp = Resources.UnloadUnusedAssets();
+                _loadStage = 3;
+                return;
+            }
+            else if (_loadStage == 3)
+            {
                 if (_unloadOp == null || _unloadOp.isDone)
                 {
                     _unloadOp = null;
-                    _loadStage = 3; // Let LoadingUI present 1 clean frame before async LoadSceneAsync!
+                    System.GC.Collect();
+                    _loadStage = 4; // Let LoadingUI present 1 clean frame before async LoadSceneAsync!
                     return;
                 }
             }
-            else if (_loadStage == 3)
+            else if (_loadStage == 4)
             {
                 _loadStage = 0;
                 string sc = _pendingScene;
@@ -3582,8 +3774,6 @@ namespace WiiUPort
                     + " sectr=" + (SECTR_AudioSystem.Initialized ? 1 : 0));
                 WiiU_FlushLog();
                 DetachSceneCameras();
-                // Keep vSyncCount=0 + ThreadPriority.High throughout LoadSceneAsync: zero 31.5ms/frame VSync sleep
-                // (~2x faster than v41) WHILE LoadingUI's bouncing slime & spinning wind animate smoothly + music plays!
                 if (!string.IsNullOrEmpty(sc))
                     SceneManager.LoadSceneAsync(sc, md);
                 return;
@@ -3599,10 +3789,10 @@ namespace WiiUPort
                     TuneActiveScene();
             }
 
-            // Silently warm up deferred world-only SFX from contiguous sharedassets2.resource while live on MainMenu!
-            if (_lastScene == "MainMenu" && _sceneTuned && !_deferredAudioDone && _loadStage == 0)
+            // Silently warm up deferred world-only SFX AFTER worldGenerated has settled (keeps ~18 MB out of LoadSceneAsync OOM peak!)
+            if (_lastScene == "worldGenerated" && _sceneTuned && !_deferredAudioDone && _loadStage == 0)
             {
-                PumpDeferredAudioClips(10);
+                PumpDeferredAudioClips(16);
             }
 
             // Opportunistic silent GC while paused (PauseMenu / MapUI / PediaUI) so Boehm GC NEVER stutters live gameplay!
@@ -3641,7 +3831,8 @@ namespace WiiUPort
                         if (sel != null && sel.transform.IsChildOf(_drcMapUi.transform))
                             esDrc.SetSelectedGameObject(null);
                     }
-                    bool touching = Input.touchCount > 0 || Input.GetMouseButton(0)
+                    bool btnActive = UpdateDrcMapButtons();
+                    bool touching = btnActive || Input.touchCount > 0 || Input.GetMouseButton(0)
                         || Input.GetMouseButtonDown(0) || Input.GetMouseButtonUp(0);
                     if (touching)
                     {
@@ -3653,7 +3844,11 @@ namespace WiiUPort
                         if (_drcTouchTail < 0f) _drcTouchTail = 0f;
                     }
                     _drcRenderCounter++;
-                    if (_drcForceRenderFrames > 0)
+                    if (btnActive)
+                    {
+                        _drcRenderThisFrame = true;
+                    }
+                    else if (_drcForceRenderFrames > 0)
                     {
                         _drcForceRenderFrames--;
                         _drcRenderThisFrame = true;
@@ -3991,24 +4186,12 @@ namespace WiiUPort
                 ScanWorldCullers();
                 if (_fpsCam != null)
                     UpdateWorldCullers(_fpsCam.transform.position, _fpsCam.transform.forward);
-                // One-time Boehm GC heap pre-expansion (+32 MB free-list slack, console has ~270 MB free!) + unified GC.Collect()!
-                if (!_gcHeapExpanded)
-                {
-                    _gcHeapExpanded = true;
-                    object[] pad = new object[32];
-                    for (int pi = 0; pi < 32; pi++)
-                        pad[pi] = new byte[1048576];
-                    pad = null;
-                    System.GC.Collect();
-                    long a2 = UnityEngine.Profiling.Profiler.GetTotalAllocatedMemoryLong() / 1048576L;
-                    long r2 = UnityEngine.Profiling.Profiler.GetTotalReservedMemoryLong() / 1048576L;
-                    WiiU_LogLine("[WiiUGC] Pre-expanded Boehm heap (+32MB slack): Alloc=" + a2 + "MB Rsv=" + r2 + "MB");
-                    WiiU_FlushLog();
-                }
-                else
-                {
-                    System.GC.Collect();
-                }
+                // Unified post-load GC sweep (v45: NO +32 MB artificial Boehm slab so 2nd-save / New Game keeps full MEM2 margin!)
+                System.GC.Collect();
+                long a2 = UnityEngine.Profiling.Profiler.GetTotalAllocatedMemoryLong() / 1048576L;
+                long r2 = UnityEngine.Profiling.Profiler.GetTotalReservedMemoryLong() / 1048576L;
+                WiiU_LogLine("[WiiUGC] World tuned GC sweep: Alloc=" + a2 + "MB Rsv=" + r2 + "MB");
+                WiiU_FlushLog();
                 _sceneTuned = true;
             }
             else if (_lastScene == "MainMenu" && foundPrimaryCam)
@@ -4078,10 +4261,9 @@ namespace WiiUPort
 
         private Camera _cam;
         private RenderTexture _activeRt; // Single reusable MEM1 RT (0 MB at Tier 0 Native 720p, <= 6 MB on Tier 1/2 -> saves 5-10.7 MB MEM1!)
-        private Material _casMat;
-        private int _mainTexId;
-        private int _texelSizeId;
-        private int _sharpId;
+        private GameObject _presentCamGo;
+        private Camera _presentCam;
+        private bool _casSupported;
 
         private int _tier; // 0 = 1280x720 Native, 1 = 1152x648 CAS, 2 = 1024x576 CAS
         private int _savedTier;
@@ -4100,8 +4282,31 @@ namespace WiiUPort
             return rt;
         }
 
+        private void EnsurePresentCam()
+        {
+            if (_presentCamGo != null) return;
+            _presentCamGo = new GameObject("WiiUCasPresentCam");
+            _presentCam = _presentCamGo.AddComponent<Camera>();
+            _presentCam.cullingMask = 0;
+            _presentCam.clearFlags = CameraClearFlags.Nothing;
+            _presentCam.backgroundColor = Color.black;
+            _presentCam.depth = -0.5f; // Onscreen Display 0 (TV): runs AFTER offscreen FPSCamera and BEFORE WeaponCamera (depth 1) & HudUI!
+            _presentCam.allowMSAA = false;
+            _presentCam.allowHDR = false;
+            _presentCam.depthTextureMode = DepthTextureMode.None;
+            _presentCam.targetDisplay = DisplayIndex.TV;
+            _presentCam.targetTexture = null;
+            _presentCam.enabled = false;
+            Type blitType = Type.GetType("WiiUPort.WiiUCasPresentBlit, Assembly-CSharp");
+            if (blitType != null)
+                _presentCamGo.AddComponent(blitType);
+        }
+
         private void ReleaseActiveRt()
         {
+            if (_presentCam != null) _presentCam.enabled = false;
+            if (_presentCamGo != null)
+                _presentCamGo.SendMessage("ClearCasSourceRt", SendMessageOptions.DontRequireReceiver);
             RenderTexture old = _activeRt;
             if (old == null) return;
             _activeRt = null;
@@ -4127,26 +4332,38 @@ namespace WiiUPort
             }
             else if (_tier == 1)
             {
+                EnsurePresentCam();
                 if (_activeRt == null || _activeRt.width != 1152 || _activeRt.height != 648)
                 {
                     if (_cam != null) _cam.targetTexture = null;
                     ReleaseActiveRt();
                     _activeRt = MakeCasRT(1152, 648);
                 }
-                if (_casMat != null) _casMat.SetFloat(_sharpId, 0.70f);
                 if (_cam != null) _cam.targetTexture = _activeRt;
+                if (_presentCamGo != null)
+                {
+                    _presentCamGo.SendMessage("SetCasSourceRt", _activeRt, SendMessageOptions.DontRequireReceiver);
+                    _presentCamGo.SendMessage("SetCasSharpness", 0.70f, SendMessageOptions.DontRequireReceiver);
+                }
+                if (_presentCam != null) _presentCam.enabled = true;
                 WiiU_ProfSetRes(1152, 648);
             }
             else
             {
+                EnsurePresentCam();
                 if (_activeRt == null || _activeRt.width != 1024 || _activeRt.height != 576)
                 {
                     if (_cam != null) _cam.targetTexture = null;
                     ReleaseActiveRt();
                     _activeRt = MakeCasRT(1024, 576);
                 }
-                if (_casMat != null) _casMat.SetFloat(_sharpId, 0.78f);
                 if (_cam != null) _cam.targetTexture = _activeRt;
+                if (_presentCamGo != null)
+                {
+                    _presentCamGo.SendMessage("SetCasSourceRt", _activeRt, SendMessageOptions.DontRequireReceiver);
+                    _presentCamGo.SendMessage("SetCasSharpness", 0.78f, SendMessageOptions.DontRequireReceiver);
+                }
+                if (_presentCam != null) _presentCam.enabled = true;
                 WiiU_ProfSetRes(1024, 576);
             }
 
@@ -4164,11 +4381,7 @@ namespace WiiUPort
             Shader sh = Shader.Find("Hidden/WiiU/AMDCASUpscale");
             if (sh != null && sh.isSupported && _cam != null)
             {
-                _casMat = new Material(sh);
-                _mainTexId = Shader.PropertyToID("_MainTex");
-                _texelSizeId = Shader.PropertyToID("_MainTex_TexelSize");
-                _sharpId = Shader.PropertyToID("_CasSharpness");
-
+                _casSupported = true;
                 _activeRt = null;
                 _tier = 0;
                 _savedTier = 0;
@@ -4177,10 +4390,11 @@ namespace WiiUPort
                 _upTimer = 0f;
                 _cooldown = 0f;
                 ApplyTier(0, false, 0f, 0f);
-                WiiU_LogLine("[WiiUDRS] Ready: 1024x576 .. 1152x648 .. 1280x720 (Native+CAS, single-RT MEM1)");
+                WiiU_LogLine("[WiiUDRS] Ready: 1024x576 .. 1152x648 .. 1280x720 (Native+OnscreenTV-CAS, single-RT MEM1)");
             }
             else
             {
+                _casSupported = false;
                 WiiU_ProfSetRes(1280, 720);
                 this.enabled = false;
             }
@@ -4188,7 +4402,7 @@ namespace WiiUPort
 
         private void Update()
         {
-            if (_cam == null || _casMat == null) return;
+            if (_cam == null || !_casSupported) return;
             if (Time.timeScale < 0.01f) return;
             float dt = Time.unscaledDeltaTime;
             if (dt > 0.1f) dt = 0.1f;
@@ -4240,42 +4454,13 @@ namespace WiiUPort
             }
         }
 
-        private void OnPostRender()
-        {
-            if (_activeRt == null || _casMat == null) return;
-            WiiU_ProfCasBegin();
-            Graphics.SetRenderTarget((RenderTexture)null);
-            float tvW = (Display.displays != null && Display.displays.Length > 0 && Display.displays[0].renderingWidth >= 1280)
-                ? (float)Display.displays[0].renderingWidth : 1280f;
-            float tvH = (Display.displays != null && Display.displays.Length > 0 && Display.displays[0].renderingHeight >= 720)
-                ? (float)Display.displays[0].renderingHeight : 720f;
-            GL.Viewport(new Rect(0f, 0f, tvW, tvH));
-            _casMat.SetTexture(_mainTexId, _activeRt);
-            _casMat.SetVector(_texelSizeId, new Vector4(
-                1f / (float)_activeRt.width,
-                1f / (float)_activeRt.height,
-                (float)_activeRt.width,
-                (float)_activeRt.height));
-            GL.PushMatrix();
-            GL.LoadOrtho();
-            _casMat.SetPass(0);
-            GL.Begin(GL.QUADS);
-            GL.TexCoord2(0f, 0f); GL.Vertex3(0f, 0f, 0.1f);
-            GL.TexCoord2(1f, 0f); GL.Vertex3(1f, 0f, 0.1f);
-            GL.TexCoord2(1f, 1f); GL.Vertex3(1f, 1f, 0.1f);
-            GL.TexCoord2(0f, 1f); GL.Vertex3(0f, 1f, 0.1f);
-            GL.End();
-            GL.PopMatrix();
-            WiiU_ProfCasEnd();
-        }
-
         private void OnEnable()
         {
             _warmupLeft = 0.5f;
             _downTimer = 0f;
             _upTimer = 0f;
             _cooldown = 0.8f;
-            if (_casMat != null && _cam != null)
+            if (_casSupported && _cam != null)
             {
                 ApplyTier(_savedTier, false, 0f, 0f);
             }
@@ -4316,7 +4501,101 @@ namespace WiiUPort
                 }
             }
             ReleaseActiveRt();
-            if (_casMat != null) { UnityEngine.Object.Destroy(_casMat); _casMat = null; }
+            if (_presentCamGo != null)
+            {
+                UnityEngine.Object.Destroy(_presentCamGo);
+                _presentCamGo = null;
+                _presentCam = null;
+            }
+        }
+    }
+
+    // Dedicated Onscreen Display 0 (TV) CAS Present Blitter (v45).
+    // Runs on WiiUCasPresentCam (targetDisplay=TV, targetTexture=null, depth=-0.5f):
+    // Unity's native RenderManager EXPLICITLY activates Display 0 (1280x720 TV GX2 backbuffer) before OnPostRender,
+    // so we NEVER call Graphics.SetRenderTarget(null) and CAS can NEVER bleed onto Display 1 (GamePad) or freeze TV!
+    public class WiiUCasPresentBlit : MonoBehaviour
+    {
+        [DllImport("slime_wiiu")]
+        private static extern void WiiU_ProfCasBegin();
+
+        [DllImport("slime_wiiu")]
+        private static extern void WiiU_ProfCasEnd();
+
+        private Camera _cam;
+        private RenderTexture _sourceRt;
+        private Material _casMat;
+        private int _mainTexId;
+        private int _texelSizeId;
+        private int _sharpId;
+        private float _sharpness = 0.70f;
+
+        private void Awake()
+        {
+            _cam = this.GetComponent<Camera>();
+            Shader sh = Shader.Find("Hidden/WiiU/AMDCASUpscale");
+            if (sh != null && sh.isSupported)
+            {
+                _casMat = new Material(sh);
+                _mainTexId = Shader.PropertyToID("_MainTex");
+                _texelSizeId = Shader.PropertyToID("_MainTex_TexelSize");
+                _sharpId = Shader.PropertyToID("_CasSharpness");
+                _casMat.SetFloat(_sharpId, _sharpness);
+            }
+        }
+
+        public void SetCasSourceRt(RenderTexture rt)
+        {
+            _sourceRt = rt;
+        }
+
+        public void ClearCasSourceRt()
+        {
+            _sourceRt = null;
+        }
+
+        public void SetCasSharpness(float sharp)
+        {
+            _sharpness = sharp;
+            if (_casMat != null) _casMat.SetFloat(_sharpId, sharp);
+        }
+
+        private void OnPostRender()
+        {
+            if (_sourceRt == null || !_sourceRt.IsCreated() || _casMat == null) return;
+            WiiU_ProfCasBegin();
+            // Display 0 (TV 1280x720) backbuffer is ALREADY bound by WiiUCasPresentCam (targetDisplay=0, targetTexture=null)!
+            float tvW = (_cam != null && _cam.pixelWidth >= 1280) ? (float)_cam.pixelWidth : 1280f;
+            float tvH = (_cam != null && _cam.pixelHeight >= 720) ? (float)_cam.pixelHeight : 720f;
+            GL.Viewport(new Rect(0f, 0f, tvW, tvH));
+            _casMat.SetTexture(_mainTexId, _sourceRt);
+            _casMat.SetVector(_texelSizeId, new Vector4(
+                1f / (float)_sourceRt.width,
+                1f / (float)_sourceRt.height,
+                (float)_sourceRt.width,
+                (float)_sourceRt.height));
+            _casMat.SetFloat(_sharpId, _sharpness);
+            GL.PushMatrix();
+            GL.LoadOrtho();
+            _casMat.SetPass(0);
+            GL.Begin(GL.QUADS);
+            GL.TexCoord2(0f, 0f); GL.Vertex3(0f, 0f, 0.1f);
+            GL.TexCoord2(1f, 0f); GL.Vertex3(1f, 0f, 0.1f);
+            GL.TexCoord2(1f, 1f); GL.Vertex3(1f, 1f, 0.1f);
+            GL.TexCoord2(0f, 1f); GL.Vertex3(0f, 1f, 0.1f);
+            GL.End();
+            GL.PopMatrix();
+            WiiU_ProfCasEnd();
+        }
+
+        private void OnDestroy()
+        {
+            _sourceRt = null;
+            if (_casMat != null)
+            {
+                UnityEngine.Object.Destroy(_casMat);
+                _casMat = null;
+            }
         }
     }
 

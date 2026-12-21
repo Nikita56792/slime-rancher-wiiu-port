@@ -907,6 +907,7 @@ public static class RewriteSlimeWiiU
             var prepWorldLoad = wiiuRt.Methods.Single(m => m.Name == "PrepareWorldLoad");
             var fastLoadWorld = wiiuRt.Methods.Single(m => m.Name == "FastLoadWorldScene");
             var fastSyncMainMenu = wiiuRt.Methods.Single(m => m.Name == "FastSyncLoadMainMenu");
+            var waitSplashFrame = wiiuRt.Methods.Single(m => m.Name == "WaitStandaloneStartSplashFrame");
             var clampPoolSize = wiiuRt.Methods.Single(m => m.Name == "ClampPoolSize");
             var fixOptionsDefaults = wiiuRt.Methods.Single(m => m.Name == "FixOptionsDefaults");
             var applySafeQuality = wiiuRt.Methods.Single(m => m.Name == "ApplySafeQualityLevel");
@@ -961,6 +962,9 @@ public static class RewriteSlimeWiiU
 
             var srcCas = helperAsm.MainModule.Types.Single(t => t.FullName == "WiiUPort.WiiUAMDCAS");
             CloneHelperType(module, srcCas, typeMap, targetTypes);
+
+            var srcCasBlit = helperAsm.MainModule.Types.Single(t => t.FullName == "WiiUPort.WiiUCasPresentBlit");
+            CloneHelperType(module, srcCasBlit, typeMap, targetTypes);
 
             var srcDrcBlit = helperAsm.MainModule.Types.Single(t => t.FullName == "WiiUPort.WiiUDrcBlit");
             CloneHelperType(module, srcDrcBlit, typeMap, targetTypes);
@@ -1029,10 +1033,16 @@ public static class RewriteSlimeWiiU
             lil.InsertBefore(firstRet, lil.Create(OpCodes.Ldarg_0));
             lil.InsertBefore(firstRet, lil.Create(OpCodes.Call, speedupLogo));
 
-            // 1b. StandaloneStartScreen.Update(): replace throttled LoadSceneAsync("MainMenu") with uninterrupted
-            //     synchronous FastSyncLoadMainMenu() after presenting 1 crisp frame of the Slime Rancher title splash!
+            // 1b. StandaloneStartScreen.Update(): present 3 VSync-paced frames of StandaloneStart (so the
+            //     official "Slime Rancher" title logo is visibly flipped to TV & GamePad!), then replace
+            //     throttled LoadSceneAsync("MainMenu") with uninterrupted synchronous FastSyncLoadMainMenu().
             var startScr = module.Types.Single(t => t.FullName == "StandaloneStartScreen");
             var startUpd = startScr.Methods.Single(m => m.Name == "Update" && !m.HasParameters);
+            var startFirst = startUpd.Body.Instructions[0];
+            var sil = startUpd.Body.GetILProcessor();
+            sil.InsertBefore(startFirst, sil.Create(OpCodes.Call, waitSplashFrame));
+            sil.InsertBefore(startFirst, sil.Create(OpCodes.Brfalse_S, startFirst));
+            sil.InsertBefore(startFirst, sil.Create(OpCodes.Ret));
             var startAsyncCall = startUpd.Body.Instructions.First(
                 i => i.OpCode == OpCodes.Call && i.Operand is MethodReference r && r.Name == "LoadSceneAsync");
             startAsyncCall.Operand = fastSyncMainMenu;
